@@ -40,7 +40,7 @@ private final class ConverterInput: @unchecked Sendable {
     }
 }
 
-// AVAudioEngine invokes the tap serially. The lock also synchronizes shutdown
+// The audio callback runs serially. The lock also synchronizes shutdown
 // with an in-flight callback, so the final audio is yielded before stream finish.
 final class AudioFeed: @unchecked Sendable {
     private let lock = NSLock()

@@ -1,5 +1,6 @@
 import AVFoundation
 import AudioToolbox
+import CoreAudio
 import Foundation
 
 // Bluetooth microphones deliver pure digital silence while the headset switches
@@ -17,64 +18,6 @@ private final class SoundGate: @unchecked Sendable {
     }
 }
 
-// One engine and the serial queue that is the only place it is touched.
-// Core Audio can block indefinitely while a Bluetooth headset changes mode; on
-// this queue that stalls only the engine, never the app.
-private final class EngineLink: @unchecked Sendable {
-    let queue = DispatchQueue(label: "no.franzvonderlippe.Diktat.microphone")
-    let engine = AVAudioEngine()
-    // Touched only on the queue.
-    var observer: NSObjectProtocol?
-
-    // Runs work on the queue, or gives up after the limit so the caller can recover.
-    func run<T: Sendable>(within seconds: Double, _ work: @escaping @Sendable (AVAudioEngine) throws -> T) async throws -> T {
-        let once = Once()
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async { [engine] in
-                let result = Result { try work(engine) }
-                if once.claim() { continuation.resume(with: result) }
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
-                if once.claim() {
-                    continuation.resume(throwing: DiktatError(message: "Mikrofonen svarer ikke. Prøv igjen, eller velg en annen mikrofon i Innstillinger."))
-                }
-            }
-        }
-    }
-
-    // Stops the engine and hands it back to the pool once the queue has done so.
-    func teardown() {
-        queue.async { [self] in
-            if let observer { NotificationCenter.default.removeObserver(observer) }
-            observer = nil
-            engine.stop()
-            engine.inputNode.removeTap(onBus: 0)
-            Task { @MainActor in EnginePool.give(self) }
-        }
-    }
-}
-
-// AVAudioEngine cannot be freed safely. Its IO unit answers device changes on a
-// queue of its own, and a listener still running there, often blocked in Core
-// Audio while a Bluetooth headset switches mode, then writes to freed memory.
-// Stopped engines are reused instead, so only a handful ever exist.
-@MainActor
-private enum EnginePool {
-    private static var idle: [EngineLink] = []
-
-    static func take() -> EngineLink {
-        idle.isEmpty ? EngineLink() : idle.removeFirst()
-    }
-
-    static func give(_ link: EngineLink) {
-        guard !idle.contains(where: { $0 === link }) else { return }
-        idle.append(link)
-    }
-}
-
-// The tap runs on the audio thread by design; AVFAudio just does not mark it Sendable.
-private struct TapBox: @unchecked Sendable { let block: AVAudioNodeTapBlock }
-
 private final class Once: @unchecked Sendable {
     private let lock = NSLock()
     private var claimed = false
@@ -87,13 +30,283 @@ private final class Once: @unchecked Sendable {
     }
 }
 
-// Owns the input for one recording. Changing the input device can leave an
-// engine with stale formats, and tapping it then raises an uncatchable
-// exception. Formats are therefore checked before every tap, and a device
-// change retries until they agree.
+// Holds the state needed by the AUHAL input callback. Released on the unit's
+// serial queue only after AudioOutputUnitStop and AudioComponentInstanceDispose.
+private final class RenderContext: @unchecked Sendable {
+    let unit: AudioUnit
+    let format: AVAudioFormat
+    private let tap: AVAudioNodeTapBlock
+    private let onError: @Sendable () -> Void
+    private let reportedError = Once()
+
+    init(unit: AudioUnit, format: AVAudioFormat, tap: @escaping AVAudioNodeTapBlock,
+         onError: @escaping @Sendable () -> Void) {
+        self.unit = unit
+        self.format = format
+        self.tap = tap
+        self.onError = onError
+    }
+
+    func render(ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+                timeStamp: UnsafePointer<AudioTimeStamp>,
+                busNumber: UInt32,
+                frameCount: UInt32) -> OSStatus {
+        guard frameCount > 0 else { return noErr }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+            return kAudio_MemFullError
+        }
+        buffer.frameLength = frameCount
+        let status = AudioUnitRender(unit, ioActionFlags, timeStamp, busNumber, frameCount, buffer.mutableAudioBufferList)
+        guard status == noErr else {
+            if reportedError.claim() { onError() }
+            return status
+        }
+        let bytes = buffer.audioBufferList.pointee.mBuffers.mDataByteSize
+        let rendered = bytes / UInt32(MemoryLayout<Float>.size)
+        guard rendered > 0, rendered <= frameCount else { return noErr }
+        buffer.frameLength = rendered
+        let time = AVAudioTime(audioTimeStamp: timeStamp, sampleRate: format.sampleRate)
+        tap(buffer, time)
+        return noErr
+    }
+}
+
+private let halInputCallback: AURenderCallback = { refCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, _ in
+    let context = Unmanaged<RenderContext>.fromOpaque(refCon).takeUnretainedValue()
+    return context.render(ioActionFlags: ioActionFlags, timeStamp: inTimeStamp,
+                          busNumber: inBusNumber, frameCount: inNumberFrames)
+}
+
+private func makeFloatFormat(sampleRate: Double, channels: UInt32) -> AVAudioFormat? {
+    guard sampleRate > 0, channels > 0 else { return nil }
+    if channels <= 2 {
+        return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                             channels: channels, interleaved: false)
+    }
+    guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channels) else {
+        return nil
+    }
+    return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                         interleaved: false, channelLayout: layout)
+}
+
+// One input-only AUHAL unit and the serial queue that is the only place it is
+// touched. Using AUHAL directly instead of AVAudioEngine avoids creating
+// CADefaultDeviceAggregate, which stays alive for the life of the process and
+// forces Bluetooth headsets into HFP whenever macOS makes them default input.
+// Core Audio can also block while a headset switches mode; on this queue that
+// stalls only this unit, never the app.
+private final class CaptureUnit: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "no.franzvonderlippe.Diktat.microphone")
+    // Touched only on the queue.
+    private var unit: AudioUnit?
+    private var device: InputDevice?
+    private var format: AVAudioFormat?
+    private var followsSystemDefault = false
+    private var initialized = false
+    private var started = false
+    private var disposed = false
+    private var renderFailed = false
+    private var renderContext: Unmanaged<RenderContext>?
+    private var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+
+    // Runs work on the queue, or gives up after the limit so the caller can recover.
+    func run<T: Sendable>(within seconds: Double, _ work: @escaping @Sendable (CaptureUnit) throws -> T) async throws -> T {
+        let once = Once()
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                let result = Result { try work(self) }
+                if once.claim() { continuation.resume(with: result) }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+                if once.claim() {
+                    continuation.resume(throwing: DiktatError(message: "Mikrofonen svarer ikke. Prøv igjen, eller velg en annen mikrofon i Innstillinger."))
+                }
+            }
+        }
+    }
+
+    func openOnQueue(lastTry: Bool) throws -> (InputDevice, AVAudioFormat) {
+        guard !disposed else { throw DiktatError(message: "Mikrofonen er ikke klar.") }
+        let inputs = AudioDevices.inputs
+        let wanted = lastTry ? AudioDevices.builtInMicrophone(in: inputs) : AudioDevices.chosen(from: inputs)
+        guard let device = wanted ?? AudioDevices.systemDefault else {
+            throw DiktatError(message: "Ingen tilgjengelig mikrofon.")
+        }
+        let followsDefault = !lastTry && AudioDevices.choice.isEmpty
+
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard let component = AudioComponentFindNext(nil, &description) else {
+            throw DiktatError(message: "Ingen tilgjengelig mikrofon.")
+        }
+        var instance: AudioUnit?
+        guard AudioComponentInstanceNew(component, &instance) == noErr, let unit = instance else {
+            throw DiktatError(message: "Ingen tilgjengelig mikrofon.")
+        }
+        self.unit = unit
+
+        var enableInput: UInt32 = 1
+        var enableOutput: UInt32 = 0
+        guard AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1,
+                                   &enableInput, UInt32(MemoryLayout<UInt32>.size)) == noErr,
+              AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
+                                   &enableOutput, UInt32(MemoryLayout<UInt32>.size)) == noErr else {
+            throw DiktatError(message: "Mikrofonen er ikke klar.")
+        }
+
+        var deviceID = device.id
+        guard AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                   &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr else {
+            throw DiktatError(message: "Mikrofonen er ikke klar.")
+        }
+
+        var hardware = AudioStreamBasicDescription()
+        var hardwareSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1,
+                                   &hardware, &hardwareSize) == noErr,
+              let format = makeFloatFormat(sampleRate: hardware.mSampleRate, channels: hardware.mChannelsPerFrame) else {
+            throw DiktatError(message: "Mikrofonen er ikke klar.")
+        }
+
+        var clientASBD = format.streamDescription.pointee
+        guard AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1,
+                                   &clientASBD, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)) == noErr else {
+            throw DiktatError(message: "Mikrofonens lydformat kan ikke konverteres.")
+        }
+
+        var maxFrames = max(AudioDevices.bufferFrameSize(device.id), 4096)
+        _ = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0,
+                                 &maxFrames, UInt32(MemoryLayout<UInt32>.size))
+
+        self.device = device
+        self.format = format
+        self.followsSystemDefault = followsDefault
+        return (device, format)
+    }
+
+    func startOnQueue(tap: @escaping AVAudioNodeTapBlock, onChanged: @escaping @Sendable () -> Void) throws {
+        guard !disposed, let unit, let device, let format else {
+            throw DiktatError(message: "Mikrofonen er ikke klar.")
+        }
+        let context = RenderContext(unit: unit, format: format, tap: tap) { [weak self] in
+            self?.markRenderFailed(onChanged: onChanged)
+        }
+        let retained = Unmanaged.passRetained(context)
+        var callback = AURenderCallbackStruct(inputProc: halInputCallback, inputProcRefCon: retained.toOpaque())
+        guard AudioUnitSetProperty(unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0,
+                                   &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)) == noErr else {
+            retained.release()
+            throw DiktatError(message: "Mikrofonen er ikke klar.")
+        }
+        renderContext = retained
+
+        guard AudioUnitInitialize(unit) == noErr else {
+            throw DiktatError(message: "Mikrofonen er ikke klar.")
+        }
+        initialized = true
+
+        guard AudioOutputUnitStart(unit) == noErr else {
+            throw DiktatError(message: "Mikrofonen er ikke klar.")
+        }
+        started = true
+
+        addListener(objectID: device.id, selector: kAudioDevicePropertyDeviceIsAlive,
+                    scope: kAudioObjectPropertyScopeGlobal, onChanged: onChanged)
+        addListener(objectID: device.id, selector: kAudioDevicePropertyNominalSampleRate,
+                    scope: kAudioObjectPropertyScopeGlobal, onChanged: onChanged)
+        addListener(objectID: device.id, selector: kAudioDevicePropertyStreamConfiguration,
+                    scope: kAudioObjectPropertyScopeInput, onChanged: onChanged)
+        if followsSystemDefault {
+            addListener(objectID: AudioObjectID(kAudioObjectSystemObject),
+                        selector: kAudioHardwarePropertyDefaultInputDevice,
+                        scope: kAudioObjectPropertyScopeGlobal, onChanged: onChanged)
+        }
+    }
+
+    func needsRebuildOnQueue() -> Bool {
+        guard !disposed, started, !renderFailed, let unit, let device, let format else { return true }
+        if followsSystemDefault, AudioDevices.systemDefault?.id != device.id { return true }
+        if !AudioDevices.isAlive(device.id) { return true }
+        if AudioDevices.nominalSampleRate(device.id) != format.sampleRate { return true }
+        if AudioDevices.inputChannelCount(device.id) != format.channelCount { return true }
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0,
+                                &running, &size) == noErr, running == 0 {
+            return true
+        }
+        return false
+    }
+
+    // Stops and disposes the unit once any in-flight work on the queue finishes.
+    func teardown() {
+        queue.async { [self] in
+            cleanupOnQueue()
+        }
+    }
+
+    private func markRenderFailed(onChanged: @escaping @Sendable () -> Void) {
+        queue.async { [self] in
+            guard !disposed else { return }
+            renderFailed = true
+            onChanged()
+        }
+    }
+
+    private func addListener(objectID: AudioObjectID, selector: AudioObjectPropertySelector,
+                             scope: AudioObjectPropertyScope, onChanged: @escaping @Sendable () -> Void) {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, !self.disposed else { return }
+            onChanged()
+        }
+        if AudioObjectAddPropertyListenerBlock(objectID, &address, queue, block) == noErr {
+            listeners.append((objectID, address, block))
+        }
+    }
+
+    private func cleanupOnQueue() {
+        guard !disposed else { return }
+        disposed = true
+        for (objectID, var address, block) in listeners {
+            _ = AudioObjectRemovePropertyListenerBlock(objectID, &address, queue, block)
+        }
+        listeners.removeAll()
+        if let unit {
+            if started {
+                _ = AudioOutputUnitStop(unit)
+                started = false
+            }
+            if initialized {
+                _ = AudioUnitUninitialize(unit)
+                initialized = false
+            }
+            var empty = AURenderCallbackStruct(inputProc: nil, inputProcRefCon: nil)
+            _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0,
+                                     &empty, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+            _ = AudioComponentInstanceDispose(unit)
+            self.unit = nil
+        }
+        renderContext?.release()
+        renderContext = nil
+    }
+}
+
+// The tap runs on the audio thread by design; AVFAudio just does not mark it Sendable.
+private struct TapBox: @unchecked Sendable { let block: AVAudioNodeTapBlock }
+
+// Owns the input for one recording. Rebuilds on a fresh unit if the active
+// device disconnects, changes format, or follows a changing system default.
 @MainActor
 final class Microphone {
-    private var link: EngineLink?
+    private var capture: CaptureUnit?
     private var tap: AVAudioNodeTapBlock?
     private var onFailure: ((Error) -> Void)?
     private var restart: Task<Void, Never>?
@@ -104,17 +317,16 @@ final class Microphone {
     private var shownDevice: String?
 
     isolated deinit {
-        link?.teardown()
+        capture?.teardown()
     }
 
-    // Opens an engine on the chosen microphone and returns its format.
+    // Opens a capture unit on the chosen microphone and returns its format.
     func open() async throws -> AVAudioFormat {
-        try await retrying { lastTry in try await openEngine(lastTry: lastTry) }
+        try await retrying { lastTry in try await openCapture(lastTry: lastTry) }
     }
 
     // A Bluetooth headset can need a few seconds to switch mode. Try again, and
-    // on the last attempt use a new engine and the Mac's own microphone rather
-    // than give up.
+    // on the last attempt use the Mac's own microphone rather than give up.
     private func retrying<T>(_ work: (_ lastTry: Bool) async throws -> T) async throws -> T {
         let attempts = 3
         for attempt in 1..<attempts {
@@ -124,38 +336,28 @@ final class Microphone {
         return try await work(true)
     }
 
-    private func openEngine(lastTry: Bool) async throws -> AVAudioFormat {
-        link?.teardown()
-        let link = lastTry ? EngineLink() : EnginePool.take()
-        self.link = link
-        let (device, format) = try await link.run(within: 4) { engine -> (InputDevice?, AVAudioFormat?) in
-            let inputs = AudioDevices.inputs
-            let wanted = lastTry ? AudioDevices.builtInMicrophone(in: inputs) : AudioDevices.chosen(from: inputs)
-            // A reused engine keeps its last device, so always name the one to use.
-            var device = wanted ?? AudioDevices.systemDefault
-            if var id = device?.id, let unit = engine.inputNode.audioUnit {
-                let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
-                                                  0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
-                if status != noErr {
-                    // A reused engine would silently keep its old device; try again instead.
-                    guard lastTry else { return (nil, nil) }
-                    device = nil
-                }
+    private func openCapture(lastTry: Bool) async throws -> AVAudioFormat {
+        capture?.teardown()
+        let unit = CaptureUnit()
+        capture = unit
+        do {
+            let (device, format) = try await unit.run(within: 4) { capture in
+                try capture.openOnQueue(lastTry: lastTry)
             }
-            let format = engine.inputNode.inputFormat(forBus: 0)
-            let valid = format.sampleRate > 0 && format.channelCount > 0
-            return (device ?? AudioDevices.systemDefault, valid ? format : nil)
+            self.device = device
+            return format
+        } catch {
+            unit.teardown()
+            if capture === unit { capture = nil }
+            throw error
         }
-        guard let format else { throw DiktatError(message: "Ingen tilgjengelig mikrofon.") }
-        self.device = device
-        return format
     }
 
     func start(tap: @escaping AVAudioNodeTapBlock, onFailure: @escaping (Error) -> Void) async throws {
         self.tap = tap
         self.onFailure = onFailure
-        if let link {
-            do { try await run(on: link); return } catch {}
+        if let capture {
+            do { try await run(on: capture); return } catch {}
         }
         try await connect()
     }
@@ -163,13 +365,13 @@ final class Microphone {
     private func connect() async throws {
         try await retrying { lastTry in
             guard tap != nil else { return }
-            _ = try await openEngine(lastTry: lastTry)
-            guard tap != nil, let link else { return }
-            try await run(on: link)
+            _ = try await openCapture(lastTry: lastTry)
+            guard tap != nil, let capture else { return }
+            try await run(on: capture)
         }
     }
 
-    private func run(on link: EngineLink) async throws {
+    private func run(on unit: CaptureUnit) async throws {
         guard let tap else { throw DiktatError(message: "Ingen tilgjengelig mikrofon.") }
         let gate = SoundGate()
         let device = device
@@ -182,31 +384,18 @@ final class Microphone {
             Task { @MainActor [weak self] in self?.onInput?(device, true) }
         }
         let box = TapBox(block: Self.gated(tap, gate: gate, heard: heard))
-        let changed: @Sendable () -> Void = { [weak self, weak link] in
-            let source = link
+        let changed: @Sendable () -> Void = { [weak self, weak unit] in
+            let source = unit
             Task { @MainActor [weak self] in self?.scheduleRestart(for: source) }
         }
-        try await link.run(within: 4) { [link] engine in
-            let input = engine.inputNode
-            // Tapping a device that has no format yet, or one the engine has not
-            // caught up with, raises an exception that Swift cannot catch.
-            let hardware = input.inputFormat(forBus: 0)
-            let tapped = input.outputFormat(forBus: 0)
-            guard hardware.sampleRate > 0, hardware.channelCount > 0,
-                  tapped.sampleRate == hardware.sampleRate, tapped.channelCount > 0 else {
-                throw DiktatError(message: "Mikrofonen er ikke klar.")
+        do {
+            try await unit.run(within: 4) { capture in
+                try capture.startOnQueue(tap: box.block, onChanged: changed)
             }
-            // nil lets the engine tap in the device's current format; AudioFeed converts per buffer.
-            input.installTap(onBus: 0, bufferSize: 2048, format: nil, block: box.block)
-            let observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
-                                                                  object: engine, queue: nil) { _ in changed() }
-            engine.prepare()
-            do { try engine.start() } catch {
-                NotificationCenter.default.removeObserver(observer)
-                input.removeTap(onBus: 0)
-                throw error
-            }
-            link.observer = observer
+        } catch {
+            unit.teardown()
+            if capture === unit { capture = nil }
+            throw error
         }
     }
 
@@ -221,10 +410,9 @@ final class Microphone {
     }
 
     // Device changes arrive in bursts; rebuild once the route has settled. Only
-    // the current engine counts, and a rebuild waits for the one before it, so
-    // two rebuilds never tap the same engine.
-    private func scheduleRestart(for source: EngineLink?) {
-        guard let source, source === link, tap != nil else { return }
+    // the current unit counts, and a rebuild waits for the one before it.
+    private func scheduleRestart(for source: CaptureUnit?) {
+        guard let source, source === capture, tap != nil else { return }
         changes += 1
         let change = changes
         let previous = restart
@@ -232,24 +420,22 @@ final class Microphone {
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             await previous?.value
             guard let self, self.changes == change else { return }
-            await self.rebuildIfStopped()
+            await self.rebuildIfNeeded()
         }
     }
 
-    // Selecting a microphone also posts a configuration change. Only a change
-    // that actually stopped the engine (a device came or went) needs a rebuild.
-    private func rebuildIfStopped() async {
-        guard let link, tap != nil else { return }
-        let running = (try? await link.run(within: 2) { engine in engine.isRunning }) ?? false
-        guard !running, self.link === link else { return }
+    private func rebuildIfNeeded() async {
+        guard let capture, tap != nil else { return }
+        let needsRebuild = (try? await capture.run(within: 2) { unit in unit.needsRebuildOnQueue() }) ?? true
+        guard needsRebuild, self.capture === capture else { return }
         await rebuild()
     }
 
     private func rebuild() async {
         do { try await connect() } catch {
             guard tap != nil else { return }
-            link?.teardown()
-            link = nil
+            capture?.teardown()
+            capture = nil
             tap = nil
             onFailure?(DiktatError(message: "Mikrofonen falt ut og kunne ikke startes igjen."))
         }
@@ -259,7 +445,7 @@ final class Microphone {
         restart?.cancel()
         restart = nil
         tap = nil
-        link?.teardown()
-        link = nil
+        capture?.teardown()
+        capture = nil
     }
 }

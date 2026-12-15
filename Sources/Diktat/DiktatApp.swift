@@ -133,8 +133,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
     }
 
     func windowWillClose(_ notification: Notification) {
-        if let window = notification.object as? NSWindow, window === whatsNewWindow {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === whatsNewWindow {
             WhatsNewRelease.markSeen()
+            whatsNewWindow = nil
+        } else if window === settingsWindow {
+            settingsWindow = nil
         }
     }
 
@@ -163,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.title = "Dikta – innstillinger"
             window.isReleasedWhenClosed = false
+            window.delegate = self
             window.contentView = NSHostingView(rootView: SettingsView(controller: controller))
             settingsWindow = window
         }
