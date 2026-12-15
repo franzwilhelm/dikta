@@ -57,11 +57,13 @@ Bytter mikrofonen under opptak, for eksempel når AirPods kobles til eller fra,
 startes lyden på nytt. Appen prøver tre ganger, siste gang med Mac-mikrofonen. Lykkes ingen av dem, stopper opptaket: alt som allerede er tatt
 opp, transkriberes og kopieres uten innliming, og panelet blir stående med
 beskjed. Teksten fra en feilet økt kan også hentes med «Kopier siste tekst».
-Stoppede lydmotorer frigjøres aldri, men gjenbrukes. macOS kan krasje appen når
-en motor frigjøres mens lydenheten fortsatt melder endringer, og det kan vare i
-mange sekunder mens en Bluetooth-enhet bytter modus. Appen velger alltid
-mikrofonen uttrykkelig, også ved Systemstandard, fordi en gjenbrukt motor ellers
-beholder forrige mikrofon.
+Opptak bruker en input-only Core Audio HAL-lydenhet (`AUHAL`) direkte på valgt
+mikrofon i stedet for `AVAudioEngine`. `AVAudioEngine` oppretter en
+prosess-global `CADefaultDeviceAggregate` så snart `inputNode` berøres, som blir
+liggende aktiv etter stopp og tvinger AirPods over i HFP (lav lydkvalitet) hver
+gang macOS setter dem som standard-mikrofon — selv når Dikta er inaktiv og satt
+til Mac-mikrofonen. Hver lydenhet styres fra sin egen serielle kø og stoppes og
+frigjøres helt mellom økter.
 
 En lydmotor kan levere flere kanaler enn mikrofonen har, for eksempel tre fra
 Mac-mikrofonen. macOS mikser ikke kanaler ned av seg selv: stereo mister høyre
